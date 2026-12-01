@@ -81,6 +81,66 @@ static void xinput_load(void){
   for(int i=0;i<3 && !xget;i++){ HMODULE h=LoadLibraryA(dl[i]); if(h) xget=(XGetState)GetProcAddress(h,"XInputGetState"); }
 }
 
+
+/* ---------------------------------------------------------------- (lossnear) the Lossnear console's virtual pad
+   Added by the TanyaLaleuve/Switch2RECOMP fork, under the AGPL v3 and the terms of NOTICE.txt like the rest.
+   LOSSNEAR_VIRTUAL_PAD_PIPE=<name>: the Lossnear application sends what the player does (their gamepad, keyboard and
+   mouse, through THEIR preset) on a named pipe, 250 times a second: the same 64-byte frame as the Lossnear forks of
+   Ryujinx, melonDS, Eglantine and ReLink ("LNMV", version 1; buttons bit N = SDL_GamepadButton N; six int16 axes, sticks
+   with Y down, triggers 0..32767; player at byte 52). While the pipe is connected the game reads only it - the keyboard,
+   the mouse and XInput would press a second button for one gesture - even when the window is not in front (the
+   application decides when it talks). Back + Start is removed: it opens the application's menu. Nothing stays pressed
+   when the pipe breaks. */
+static volatile LONG ln_connected;
+static SRWLOCK ln_lock = SRWLOCK_INIT;
+static u32 ln_buttons;
+static i16 ln_axes[6];
+
+static u32 ln_rd32(const u8* p){ return (u32)p[0]|(u32)p[1]<<8|(u32)p[2]<<16|(u32)p[3]<<24; }
+static u16 ln_rd16(const u8* p){ return (u16)(p[0]|p[1]<<8); }
+
+static DWORD WINAPI ln_loop(LPVOID arg){
+  const char* name=(const char*)arg; char path[300]; snprintf(path,sizeof path,"\\\\.\\pipe\\%s",name);
+  u8 buf[64*9]; int announced=0;
+  for(;;){
+    HANDLE h=CreateFileA(path,GENERIC_READ,0,NULL,OPEN_EXISTING,0,NULL);
+    if(h==INVALID_HANDLE_VALUE){ DWORD e=GetLastError(); if(!announced){ LOG("lossnear: virtual pad: no pipe yet (error %lu), waiting\n",(unsigned long)e); announced=1; }
+      if(e==ERROR_PIPE_BUSY) WaitNamedPipeA(path,500); else Sleep(200); continue; }
+    announced=0; InterlockedExchange(&ln_connected,1); LOG("lossnear: virtual pad connected\n");
+    size_t filled=0;
+    for(;;){ DWORD n=0; if(!ReadFile(h,buf+filled,(DWORD)(sizeof buf-filled),&n,NULL) || !n) break; filled+=n;
+      size_t s=0;
+      while(filled-s>=64){ const u8* f=buf+s;
+        if(ln_rd32(f)==0x564D4E4Cu && ln_rd16(f+4)==1 && ln_rd16(f+6)==64){
+          if(f[52]==0){ AcquireSRWLockExclusive(&ln_lock); ln_buttons=ln_rd32(f+12);
+            for(int i=0;i<6;i++) ln_axes[i]=(i16)ln_rd16(f+16+2*i); ReleaseSRWLockExclusive(&ln_lock); }
+          s+=64; } else s++; }
+      memmove(buf,buf+s,filled-s); filled-=s; }
+    CloseHandle(h); InterlockedExchange(&ln_connected,0);
+    AcquireSRWLockExclusive(&ln_lock); ln_buttons=0; memset(ln_axes,0,sizeof ln_axes); ReleaseSRWLockExclusive(&ln_lock);
+    LOG("lossnear: virtual pad disconnected, waiting for the application again\n"); }
+  return 0; }
+
+static void ln_start(void){
+  const char* name=getenv("LOSSNEAR_VIRTUAL_PAD_PIPE"); if(!name || !*name) return;
+  static char copy[256]; snprintf(copy,sizeof copy,"%s",name);
+  HANDLE t=CreateThread(NULL,0,ln_loop,copy,0,NULL); if(t) CloseHandle(t);
+  LOG("lossnear: virtual pad: reading pipe %s\n",copy); }
+
+/* the pad state from the pipe, in this runtime's bits (A right, B bottom, X top, Y left, like video_poll's XInput). 0: not connected */
+static int ln_read(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
+  if(!InterlockedCompareExchange(&ln_connected,0,0)) return 0;
+  AcquireSRWLockShared(&ln_lock); u32 x=ln_buttons; i16 a[6]; memcpy(a,ln_axes,sizeof a); ReleaseSRWLockShared(&ln_lock);
+  if((x&(1u<<4)) && (x&(1u<<6))) x&=~((1u<<4)|(1u<<6));
+  u64 o=0;
+  if(x&(1u<<1)) o|=1<<0;  if(x&(1u<<0)) o|=1<<1;  if(x&(1u<<3)) o|=1<<2;  if(x&(1u<<2)) o|=1<<3;
+  if(x&(1u<<7)) o|=1<<4;  if(x&(1u<<8)) o|=1<<5;  if(x&(1u<<9)) o|=1<<6;  if(x&(1u<<10)) o|=1<<7;
+  if(a[4]>8000) o|=1<<8;  if(a[5]>8000) o|=1<<9;
+  if(x&(1u<<6)) o|=1<<10; if(x&(1u<<4)) o|=1<<11;
+  if(x&(1u<<13)) o|=1<<12; if(x&(1u<<11)) o|=1<<13; if(x&(1u<<14)) o|=1<<14; if(x&(1u<<12)) o|=1<<15;
+  *b=o; *lx=a[0]; *ly=a[1]==-32768? 32767 : -a[1]; *rx=a[2]; *ry=a[3]==-32768? 32767 : -a[3];
+  return 1; }
+
 static void set_fullscreen(int on){
   DWORD st=GetWindowLong(g_hwnd,GWL_STYLE);
   if(on && !g_fullscreen){
@@ -315,7 +375,7 @@ static void win_thread(void* arg){ (void)arg;
 
 void video_init(const char* title){
   snprintf(g_title,sizeof g_title,"%s - SwitchRecomp  (F1 help)",title);
-  xinput_load(); timeBeginPeriod(1);
+  xinput_load(); ln_start(); timeBeginPeriod(1);   /* (lossnear) ln_start */
   g_ready=CreateEventA(NULL,TRUE,FALSE,NULL);
   _beginthread(win_thread,1<<20,NULL);
   WaitForSingleObject(g_ready,INFINITE);
@@ -363,6 +423,11 @@ static i32 axis(u64 b, int neg, int pos){ return ((b>>pos)&1? 32767:0) - ((b>>ne
 static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
 
 void video_poll(void){
+  { u64 lb; i32 llx, lly, lrx, lry;   /* (lossnear) the virtual pad, when the application is connected */
+    if(ln_read(&lb,&llx,&lly,&lrx,&lry)){
+      if(llx<-16000) lb|=1ull<<16; if(lly>16000) lb|=1ull<<17; if(llx>16000) lb|=1ull<<18; if(lly<-16000) lb|=1ull<<19;
+      if(lrx<-16000) lb|=1ull<<20; if(lry>16000) lb|=1ull<<21; if(lrx>16000) lb|=1ull<<22; if(lry<-16000) lb|=1ull<<23;
+      g_pad.buttons=lb; g_pad.lx=llx; g_pad.ly=lly; g_pad.rx=lrx; g_pad.ry=lry; return; } }
   int focused=GetForegroundWindow()==g_hwnd && !g_controls_open;
   u64 k=focused?keys_held:0, b=k&0xFFFFull;
   i32 lx=axis(k,40,42), ly=axis(k,43,41), rx=axis(k,44,46), ry=axis(k,47,45);
